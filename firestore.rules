@@ -1,0 +1,93 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function hasRole(role) {
+      return signedIn() && request.auth.token.role == role;
+    }
+
+    function isSuperAdmin() {
+      return hasRole('SUPER_ADMIN');
+    }
+
+    function isWardCouncillor(wardId) {
+      return hasRole('WARD_COUNCILLOR') && request.auth.token.ward_id == wardId;
+    }
+
+    function isDepartmentHead(wardId) {
+      return hasRole('DEPARTMENT_HEAD')
+        && (!('ward_id' in request.auth.token) || request.auth.token.ward_id == wardId);
+    }
+
+    match /civic_users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isSuperAdmin());
+      allow create, update, delete: if false;
+    }
+
+    match /suggestions/{suggestionId} {
+      allow read: if signedIn();
+
+      allow create: if hasRole('CITIZEN')
+        && request.resource.data.citizen_id == request.auth.uid
+        && request.resource.data.status == 'SUBMITTED'
+        && request.resource.data.category in ['ROADS', 'WASTE', 'STREETLIGHTS', 'WATER_SUPPLY']
+        && request.resource.data.latitude is number
+        && request.resource.data.longitude is number
+        && request.resource.data.latitude >= -90
+        && request.resource.data.latitude <= 90
+        && request.resource.data.longitude >= -180
+        && request.resource.data.longitude <= 180;
+
+      allow update: if isSuperAdmin()
+        || (
+          isWardCouncillor(resource.data.ward_id)
+          && resource.data.status == 'SUBMITTED'
+          && request.resource.data.status == 'UNDER_REVIEW'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updated_at'])
+        )
+        || (
+          isDepartmentHead(resource.data.ward_id)
+          && request.resource.data.status in ['IN_PROGRESS', 'RESOLVED_PENDING_CONFIRMATION']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'updated_at', 'officer_notes', 'before_image_url',
+            'after_image_url', 'resolved_by_officer_id',
+            'completion_timestamp', 'digital_signature_hash'
+          ])
+        )
+        || (
+          hasRole('CITIZEN')
+          && resource.data.citizen_id == request.auth.uid
+          && resource.data.status == 'RESOLVED_PENDING_CONFIRMATION'
+          && request.resource.data.status == 'CLOSED'
+          && request.resource.data.citizen_confirmed == true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'citizen_confirmed', 'updated_at'])
+        );
+
+      allow delete: if isSuperAdmin();
+
+      match /upvotes/{uid} {
+        allow read: if signedIn();
+        allow create: if hasRole('CITIZEN')
+          && request.auth.uid == uid
+          && request.resource.data.user_id == uid
+          && request.resource.data.suggestion_id == suggestionId
+          && !exists(/databases/$(database)/documents/suggestions/$(suggestionId)/upvotes/$(uid));
+        allow update, delete: if false;
+      }
+    }
+
+    match /ward_summary_projections/{wardId} {
+      allow read: if isSuperAdmin()
+        || isWardCouncillor(wardId)
+        || isDepartmentHead(wardId);
+      allow write: if isSuperAdmin();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

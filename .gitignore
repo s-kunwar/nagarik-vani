@@ -1,0 +1,28 @@
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+dev-dist/
+*.log
+
+# Local database, queue, and demo state (never commit user data)
+civic_data.json
+work_logs_db.json
+workers_db.json
+disputes_db.json
+*_db.json
+*_wal.json
+bot_sessions.json
+
+# Firebase project and service-account credentials
+firebase-applet-config.json
+firebase-blueprint.json
+firebase-service-account*.json
+service-account*.json
+
+# Local planning artifacts and OS metadata
+artefacts/
+metadata.json
+.DS_Store
+Thumbs.db

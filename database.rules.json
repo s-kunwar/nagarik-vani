@@ -1,0 +1,16 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "suggestions": {
+      ".read": "auth != null && (auth.token.role === 'CITIZEN' || auth.token.role === 'WARD_COUNCILLOR' || auth.token.role === 'DEPARTMENT_HEAD' || auth.token.role === 'SUPER_ADMIN')",
+      ".write": false
+    },
+    "ward_summary_projections": {
+      "$wardId": {
+        ".read": "auth != null && (auth.token.role === 'SUPER_ADMIN' || ((auth.token.role === 'WARD_COUNCILLOR' || auth.token.role === 'DEPARTMENT_HEAD') && auth.token.ward_id === $wardId))",
+        ".write": false
+      }
+    }
+  }
+}
