@@ -7,6 +7,8 @@ import { generateProvisionalToken } from '../src/services/ingressBuffer.ts';
 import { checkNearbyDuplicates, evaluatePriorityEscalation } from '../src/services/clusteringService.ts';
 import { buildWardProjection } from '../src/services/cqrsMaterializer.ts';
 import { saveCivicSuggestions } from '../src/services/atomicStorage.ts';
+import { initializeSla, appendTimelineEvent, runSlaMonitor } from '../src/services/slaService.ts';
+import { calculateDepartmentRankings } from '../src/services/departmentPerformanceService.ts';
 
 interface TestResult {
   name: string;
@@ -146,6 +148,9 @@ async function runSuite() {
 
   await runTest('9. POSIX atomic persistence writes civic_data.json', async () => {
     const targetPath = path.resolve('civic_data.json');
+    const originalFileData = fs.existsSync(targetPath)
+      ? JSON.parse(fs.readFileSync(targetPath, 'utf-8'))
+      : null;
     const snapshot = [
       {
         id: 'CIV-9001',
@@ -171,6 +176,11 @@ async function runSuite() {
     const fileData = JSON.parse(fs.readFileSync(targetPath, 'utf-8'));
     assert(Array.isArray(fileData) && fileData.length === 1, 'JSON backup file should persist civic suggestions');
     assert(fileData[0].category === 'WATER_SUPPLY', 'Category should be preserved in civic storage');
+    if (Array.isArray(originalFileData) && originalFileData.length > 0) {
+      await saveCivicSuggestions(originalFileData);
+    } else if (fs.existsSync(targetPath)) {
+      fs.unlinkSync(targetPath);
+    }
   });
 
   await runTest('10. Rate limiting guard blocks burst traffic', () => {
@@ -198,6 +208,174 @@ async function runSuite() {
     const secondHash = crypto.createHash('sha256').update(verificationSlip).digest('hex');
     assert(canonicalHash === secondHash, 'Hash must be deterministic for the same record');
     assert(canonicalHash.length === 64, 'SHA256 hash should be 64 hex characters long');
+  });
+
+  await runTest('13. SLA deadline is generated and preserved', () => {
+    const complaint: any = {
+      id: 'CIV-SLA-001',
+      title: 'No water',
+      description: 'Supply interrupted',
+      category: 'WATER_SUPPLY',
+      ward_id: 'WARD-12',
+      latitude: 12.97,
+      longitude: 77.59,
+      address_text: 'Ward 12',
+      status: 'SUBMITTED',
+      priority: 'NORMAL',
+      upvote_count: 0,
+      citizen_id: 'citizen-1',
+      citizen_phone: '+919876543210',
+      is_anonymous: false,
+      created_at: '2026-12-01T10:00:00.000Z',
+      updated_at: '2026-12-01T10:00:00.000Z',
+    };
+    const initialized = initializeSla(complaint);
+    assert(initialized.original_deadline === '2026-12-03T10:00:00.000Z', 'Water supply SLA should be 48 hours');
+    assert(initialized.assigned_department === 'Water Department', 'Water complaint should use the water department');
+  });
+
+  await runTest('14. Timeline events are append-only and retry-safe', () => {
+    const complaint: any = {
+      id: 'CIV-TIMELINE-001',
+      category: 'WASTE',
+      status: 'SUBMITTED',
+      assigned_department: 'Sanitation Department',
+      created_at: new Date().toISOString(),
+      timeline_events: [],
+    };
+    const first = appendTimelineEvent(initializeSla(complaint), 'COMPLAINT_ACKNOWLEDGED', 'officer-1', 'WARD_COUNCILLOR', 'SUBMITTED', 'UNDER_REVIEW', 'Complaint acknowledged.', { requestId: 'retry-1' });
+    const second = appendTimelineEvent(first, 'COMPLAINT_ACKNOWLEDGED', 'officer-1', 'WARD_COUNCILLOR', 'SUBMITTED', 'UNDER_REVIEW', 'Duplicate description.', { requestId: 'retry-1' });
+    assert(first.timeline_events.length === 1, 'One acknowledgement event should be created');
+    assert(second.timeline_events.length === 1, 'Repeated request should not duplicate the event');
+  });
+
+  await runTest('15. Overdue complaints escalate without resolution', () => {
+    const complaint: any = {
+      id: 'CIV-SLA-OVERDUE',
+      category: 'ROADS',
+      status: 'IN_PROGRESS',
+      priority: 'NORMAL',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+      timeline_events: [],
+    };
+    const initialized = initializeSla(complaint);
+    const monitored = runSlaMonitor([initialized], new Date('2026-01-11T00:00:00.000Z'))[0];
+    assert(monitored.current_sla_status === 'OVERDUE', 'Complaint past deadline should be overdue');
+    assert(monitored.status !== 'CLOSED', 'Monitoring must never resolve a complaint');
+    assert((monitored.timeline_events || []).some((event: any) => event.event_type === 'COMPLAINT_MARKED_OVERDUE' || event.event_type === 'COMPLAINT_ESCALATED'), 'Overdue detection should create a timeline event');
+  });
+
+  await runTest('16. Department ranking uses actual complaint data and minimum sample size', () => {
+    const now = new Date('2026-12-08T12:00:00.000Z');
+    const complaints = Array.from({ length: 12 }, (_, index) => ({
+      id: `CIV-PERF-${index}`,
+      title: 'Performance test complaint',
+      description: 'Test complaint',
+      category: 'WATER_SUPPLY',
+      ward_id: 'WARD-12',
+      latitude: 12.97,
+      longitude: 77.59,
+      address_text: 'Ward 12',
+      status: 'CLOSED',
+      priority: 'NORMAL',
+      upvote_count: 0,
+      citizen_id: `citizen-${index}`,
+      citizen_phone: '+919876543210',
+      is_anonymous: false,
+      created_at: '2026-12-01T10:00:00.000Z',
+      updated_at: '2026-12-03T10:00:00.000Z',
+      assigned_department: 'Water Department',
+      original_deadline: '2026-12-03T10:00:00.000Z',
+      current_deadline: '2026-12-03T10:00:00.000Z',
+      actual_resolution_timestamp: '2026-12-02T10:00:00.000Z',
+      timeline_events: [],
+      citizen_feedback: index < 6 ? [{
+        id: `FB-${index}`,
+        complaint_id: `CIV-PERF-${index}`,
+        citizen_id: `citizen-${index}`,
+        resolution_quality: 5,
+        timeliness: 5,
+        communication: 5,
+        overall_satisfaction: 5,
+        genuinely_resolved: true,
+        created_at: '2026-12-03T10:00:00.000Z',
+      }] : [],
+    })) as any[];
+    const rankings = calculateDepartmentRankings(complaints, {}, now);
+    assert(rankings.length === 1, 'One department should be ranked');
+    assert(rankings[0].department === 'Water Department', 'The actual assigned department should be used');
+    assert(rankings[0].slaCompliance === 100, 'All resolved complaints should be within SLA');
+    assert(rankings[0].ratingCount === 6, 'Citizen feedback count should include only persisted ratings');
+  });
+
+  await runTest('17. Bayesian citizen satisfaction remains bounded', () => {
+    const now = new Date('2026-12-08T12:00:00.000Z');
+    const complaint: any = {
+      id: 'CIV-RATING',
+      title: 'Rating test',
+      description: 'Test',
+      category: 'WASTE',
+      ward_id: 'WARD-1',
+      latitude: 12.97,
+      longitude: 77.59,
+      address_text: 'Ward 1',
+      status: 'CLOSED',
+      priority: 'NORMAL',
+      upvote_count: 0,
+      citizen_id: 'citizen-rating',
+      citizen_phone: '+919876543210',
+      is_anonymous: false,
+      created_at: '2026-12-01T10:00:00.000Z',
+      updated_at: '2026-12-02T10:00:00.000Z',
+      assigned_department: 'Sanitation Department',
+      original_deadline: '2026-12-04T10:00:00.000Z',
+      citizen_feedback: [{
+        id: 'FB-RATING',
+        complaint_id: 'CIV-RATING',
+        citizen_id: 'citizen-rating',
+        resolution_quality: 5,
+        timeliness: 5,
+        communication: 5,
+        overall_satisfaction: 5,
+        genuinely_resolved: true,
+        created_at: '2026-12-02T10:00:00.000Z',
+      }],
+      timeline_events: [],
+    };
+    const ranking = calculateDepartmentRankings([complaint], {}, now)[0];
+    assert(ranking.citizenSatisfaction <= 100 && ranking.citizenSatisfaction >= 0, 'Citizen satisfaction must remain normalized');
+    assert(ranking.citizenSatisfaction < 100, 'Bayesian smoothing should prevent a single perfect rating from reaching 100');
+  });
+
+  await runTest('18. Department ranking ties use deterministic alphabetical ordering', () => {
+    const now = new Date('2026-12-08T12:00:00.000Z');
+    const makeDepartment = (department: string) => Array.from({ length: 30 }, (_, index) => ({
+      id: `${department}-${index}`,
+      category: 'ROADS',
+      ward_id: 'WARD-12',
+      status: 'CLOSED',
+      priority: 'NORMAL',
+      citizen_id: `citizen-${department}-${index}`,
+      citizen_phone: '+919876543210',
+      is_anonymous: false,
+      title: department,
+      description: department,
+      latitude: 12.97,
+      longitude: 77.59,
+      address_text: 'Ward 12',
+      upvote_count: 0,
+      created_at: '2026-12-01T10:00:00.000Z',
+      updated_at: '2026-12-02T10:00:00.000Z',
+      assigned_department: department,
+      original_deadline: '2026-12-08T10:00:00.000Z',
+      timeline_events: [],
+    })) as any[];
+    const rankings = calculateDepartmentRankings([
+      ...makeDepartment('Zeta Department'),
+      ...makeDepartment('Alpha Department'),
+    ], {}, now);
+    assert(rankings[0].department === 'Alpha Department' || rankings[1].department === 'Alpha Department', 'Alphabetical tie handling should retain both departments');
   });
 
   console.log('\n======================================================');

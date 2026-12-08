@@ -144,6 +144,38 @@ export async function updateCivicSuggestion(
   return data.suggestion;
 }
 
+export async function loadComplaintTimeline(id: string): Promise<{
+  complaint: {
+    id: string;
+    submittedAt: string;
+    department?: string;
+    status: SuggestionStatus;
+    originalDeadline?: string;
+    currentDeadline?: string;
+    sla: {
+      state: 'ON_TRACK' | 'APPROACHING' | 'OVERDUE' | 'PAUSED' | 'RESOLVED';
+      elapsedHours: number;
+      remainingHours: number;
+      pausedHours: number;
+      percentConsumed: number;
+    };
+  };
+  timeline: Array<{
+    id: string;
+    event_type: string;
+    timestamp: string;
+    public_description: string;
+    evidence_reference?: string;
+  }>;
+}> {
+  const response = await fetchWithAuth(`/api/suggestions/${encodeURIComponent(id)}/timeline`);
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.error || 'Could not load complaint timeline.');
+  }
+  return response.json();
+}
+
 export function getCategoryLabel(category: CivicCategory): string {
   return ({
     ROADS: 'Roads',

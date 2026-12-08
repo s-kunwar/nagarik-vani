@@ -8,7 +8,9 @@ import {
   boolean, 
   doublePrecision, 
   numeric,
-  uniqueIndex
+  uniqueIndex,
+  jsonb,
+  index
 } from 'drizzle-orm/pg-core';
 
 // 1. Users Table (Workers, Employers/Contractors, Administrators)
@@ -156,7 +158,26 @@ export const suggestions = pgTable('suggestions', {
   citizenConfirmed: boolean('citizen_confirmed').default(false),
   digitalSignatureHash: text('digital_signature_hash'),
   completionTimestamp: timestamp('completion_timestamp'),
-});
+  assignedDepartment: text('assigned_department'),
+  assignedOfficerId: text('assigned_officer_id'),
+  slaPolicySnapshot: jsonb('sla_policy_snapshot'),
+  originalDeadline: timestamp('original_deadline'),
+  currentDeadline: timestamp('current_deadline'),
+  actualResolutionTimestamp: timestamp('actual_resolution_timestamp'),
+  totalElapsedHours: doublePrecision('total_elapsed_hours').default(0),
+  totalPausedHours: doublePrecision('total_paused_hours').default(0),
+  currentSlaStatus: text('current_sla_status').default('ON_TRACK'),
+  escalatedLevel: integer('escalated_level').default(0),
+  escalatedAt: timestamp('escalated_at'),
+  timelineEvents: jsonb('timeline_events').default([]),
+  deadlineExtensions: jsonb('deadline_extensions').default([]),
+  slaPauses: jsonb('sla_pauses').default([]),
+}, (table) => ({
+  complaintIdIndex: index('suggestions_complainant_id_idx').on(table.id),
+  departmentIndex: index('suggestions_department_idx').on(table.assignedDepartment),
+  slaStatusIndex: index('suggestions_sla_status_idx').on(table.currentSlaStatus),
+  deadlineIndex: index('suggestions_current_deadline_idx').on(table.currentDeadline),
+}));
 
 export const upvotes = pgTable('upvotes', {
   id: text('id').primaryKey(),
@@ -176,6 +197,67 @@ export const resolutionProofs = pgTable('resolution_proofs', {
   citizenConfirmed: boolean('citizen_confirmed').notNull().default(false),
   completionTimestamp: timestamp('completion_timestamp').notNull(),
   digitalSignatureHash: text('digital_signature_hash').notNull(),
+});
+
+export const slaPolicies = pgTable('sla_policies', {
+  id: text('id').primaryKey(),
+  department: text('department').notNull(),
+  category: text('category').notNull(),
+  priority: text('priority').notNull().default('NORMAL'),
+  durationHours: integer('duration_hours').notNull(),
+  calculationMode: text('calculation_mode').notNull().default('CALENDAR'),
+  approachingPercent: integer('approaching_percent').notNull().default(75),
+  overduePercent: integer('overdue_percent').notNull().default(100),
+  departmentHeadHours: integer('department_head_hours').notNull().default(24),
+  administrativeHours: integer('administrative_hours').notNull().default(72),
+  active: boolean('active').notNull().default(true),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const complaintTimelineEvents = pgTable('complaint_timeline_events', {
+  id: text('id').primaryKey(),
+  complaintId: text('complaint_id').notNull(),
+  eventType: text('event_type').notNull(),
+  previousStatus: text('previous_status'),
+  newStatus: text('new_status'),
+  occurredAt: timestamp('occurred_at').defaultNow().notNull(),
+  actorId: text('actor_id').notNull(),
+  actorRole: text('actor_role').notNull(),
+  department: text('department').notNull(),
+  publicDescription: text('public_description').notNull(),
+  evidenceReference: text('evidence_reference'),
+  metadata: jsonb('metadata').default({}),
+}, (table) => ({
+  complaintIndex: index('timeline_complaint_idx').on(table.complaintId),
+  occurredIndex: index('timeline_occurred_idx').on(table.occurredAt),
+  departmentIndex: index('timeline_department_idx').on(table.department),
+}));
+
+export const citizenComplaintFeedback = pgTable('citizen_complaint_feedback', {
+  id: text('id').primaryKey(),
+  complaintId: text('complaint_id').notNull(),
+  citizenId: text('citizen_id').notNull(),
+  resolutionQuality: integer('resolution_quality').notNull(),
+  timeliness: integer('timeliness').notNull(),
+  communication: integer('communication').notNull(),
+  overallSatisfaction: integer('overall_satisfaction').notNull(),
+  genuinelyResolved: boolean('genuinely_resolved').notNull(),
+  writtenFeedback: text('written_feedback'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+}, (table) => ({
+  complaintIndex: index('feedback_complaint_idx').on(table.complaintId),
+  citizenIndex: index('feedback_citizen_idx').on(table.citizenId),
+  complaintCitizenUnique: uniqueIndex('feedback_complaint_citizen_unique').on(table.complaintId, table.citizenId),
+}));
+
+export const departmentPerformanceWeights = pgTable('department_performance_weights', {
+  id: text('id').primaryKey(),
+  sla: integer('sla').notNull().default(30),
+  responsiveness: integer('responsiveness').notNull().default(20),
+  resolution: integer('resolution').notNull().default(20),
+  satisfaction: integer('satisfaction').notNull().default(20),
+  reliability: integer('reliability').notNull().default(10),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
 // Relations

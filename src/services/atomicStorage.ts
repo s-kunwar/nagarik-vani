@@ -155,7 +155,7 @@ export async function initializeCivicStorage(): Promise<void> {
   try {
     if (adminDb) {
       const snapshot = await adminDb.collection('suggestions').get();
-      const cloudSuggestions = snapshot.docs.map((document) => document.data() as Suggestion);
+      const cloudSuggestions = snapshot.docs.map((document: any) => document.data() as Suggestion);
       if (cloudSuggestions.length > 0) {
         await saveCivicSuggestions(cloudSuggestions);
         return;

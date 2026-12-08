@@ -15,6 +15,7 @@ export const MetricsOverview: React.FC<MetricsOverviewProps> = ({ suggestions })
   const completed = suggestions.filter((item) => item.status === 'CLOSED' || item.status === 'RESOLVED_PENDING_CONFIRMATION').length;
   const resolutionRate = suggestions.length ? Math.round((completed / suggestions.length) * 100) : 0;
   const escalations = suggestions.filter((item) => item.priority === 'HIGH_PRIORITY' || item.upvote_count >= 25).length;
+  const overdue = suggestions.filter((item) => item.current_sla_status === 'OVERDUE').length;
 
   const speakMetric = (key: string, count: number) => {
     if (activeSpeechCard === key) {
@@ -30,11 +31,12 @@ export const MetricsOverview: React.FC<MetricsOverviewProps> = ({ suggestions })
     { key: 'active', title: 'Active Civic Proposals', value: active.toString().padStart(2, '0'), desc: 'Open submissions across the civic register', foot: `${suggestions.length} total tickets`, icon: <FileText className="w-4 h-4" />, color: 'bg-[#1e7587]', spoken: active },
     { key: 'sla', title: 'SLA Resolution Rate', value: `${resolutionRate}%`, desc: 'Tickets resolved or awaiting citizen confirmation', foot: `${completed} resolutions submitted`, icon: <CheckCircle2 className="w-4 h-4" />, color: 'bg-[#38a169]', spoken: resolutionRate },
     { key: 'escalations', title: 'High Priority Escalations', value: escalations.toString().padStart(2, '0'), desc: 'Tickets with 25 or more community upvotes', foot: 'Urgent administrative review', icon: <AlertTriangle className="w-4 h-4" />, color: 'bg-[#d97706]', spoken: escalations },
+    { key: 'overdue', title: 'Overdue Complaints', value: overdue.toString().padStart(2, '0'), desc: 'Current complaints past their approved deadline', foot: overdue ? 'Administrative escalation active' : 'No active SLA breaches', icon: <AlertTriangle className="w-4 h-4" />, color: 'bg-[#dc2626]', spoken: overdue },
   ];
 
   return (
     <div className="mb-6">
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {cards.map((card) => <div key={card.key} className="comic-card p-4 sm:p-5 flex flex-col justify-between group bg-[#fffef9]">
           <div className="flex items-center justify-between gap-2 border-b-2 border-[#232b28]/15 pb-2 mb-2">
             <div className="flex items-center gap-2">

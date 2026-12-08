@@ -35,6 +35,8 @@ import { buildWardProjection, getMaterializedSummary, updateWardMaterializedSumm
 import { checkNearbyDuplicates, evaluatePriorityEscalation } from './src/services/clusteringService.ts';
 import { appendCivicSuggestion, getCivicSuggestions, initializeCivicStorage, recordCivicUpvote, saveCivicSuggestions } from './src/services/atomicStorage.ts';
 import { INITIAL_SUGGESTIONS } from './src/data/initialSuggestions.ts';
+import { appendTimelineEvent, configureSlaPolicy, getSlaView, initializeSla, runSlaMonitor, SLA_POLICIES } from './src/services/slaService.ts';
+import { calculateDepartmentRankings, configurePerformanceWeights, PERFORMANCE_WEIGHTS } from './src/services/departmentPerformanceService.ts';
 
 const app = express();
 
@@ -674,7 +676,8 @@ app.post('/api/suggestions', requireAuth, requireRole(['CITIZEN']), async (req: 
       });
     }
 
-    const suggestion = {
+    const now = new Date().toISOString();
+    let suggestion = {
       id: `CIV-${Date.now()}`,
       title,
       description,
@@ -689,8 +692,8 @@ app.post('/api/suggestions', requireAuth, requireRole(['CITIZEN']), async (req: 
       citizen_id: req.user?.uid || '',
       citizen_phone: req.user?.phoneNumber || '',
       is_anonymous: Boolean(body.is_anonymous),
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      created_at: now,
+      updated_at: now,
       evidence_photo_url: typeof body.before_image_url === 'string' ? body.before_image_url : undefined,
     };
 
@@ -698,6 +701,16 @@ app.post('/api/suggestions', requireAuth, requireRole(['CITIZEN']), async (req: 
       return res.status(400).json({ error: 'Authenticated citizen identity is incomplete.' });
     }
 
+    suggestion = appendTimelineEvent(
+      initializeSla(suggestion as any),
+      'COMPLAINT_SUBMITTED',
+      req.user?.uid || '',
+      'CITIZEN',
+      undefined,
+      'SUBMITTED',
+      'The complaint was submitted and assigned an SLA resolution deadline.',
+      { requestId: body.requestId || now },
+    ) as typeof suggestion;
     const saved = await appendCivicSuggestion(suggestion as any);
     refreshWardProjection(saved.ward_id);
     res.status(201).json({ success: true, suggestion: saved });
@@ -749,7 +762,7 @@ app.patch('/api/suggestions/:id/status', requireAuth, async (req: AuthRequest, r
     const role = (req.user?.role || '').toUpperCase();
     const isCitizen = suggestion.citizen_id === req.user?.uid;
     const isSuperAdmin = role === 'SUPER_ADMIN';
-    const allowedStatuses = ['SUBMITTED', 'UNDER_REVIEW', 'IN_PROGRESS', 'RESOLVED_PENDING_CONFIRMATION', 'CLOSED', 'REJECTED'];
+    const allowedStatuses = ['SUBMITTED', 'UNDER_REVIEW', 'IN_PROGRESS', 'RESOLVED_PENDING_CONFIRMATION', 'CLOSED', 'REJECTED', 'REOPENED'];
     if (!allowedStatuses.includes(normalizedStatus)) {
       return res.status(400).json({ error: 'Invalid civic ticket status.' });
     }
@@ -758,12 +771,15 @@ app.patch('/api/suggestions/:id/status', requireAuth, async (req: AuthRequest, r
       (role === 'WARD_COUNCILLOR' && normalizedStatus === 'UNDER_REVIEW' && suggestion.status === 'SUBMITTED') ||
       (role === 'DEPARTMENT_HEAD' && ['IN_PROGRESS', 'RESOLVED_PENDING_CONFIRMATION'].includes(normalizedStatus)) ||
       (isSuperAdmin && normalizedStatus !== 'CLOSED') ||
-      (isCitizen && normalizedStatus === 'CLOSED' && suggestion.status === 'RESOLVED_PENDING_CONFIRMATION');
+      (isCitizen && normalizedStatus === 'CLOSED' && suggestion.status === 'RESOLVED_PENDING_CONFIRMATION') ||
+      (isCitizen && normalizedStatus === 'REOPENED' && suggestion.status === 'RESOLVED_PENDING_CONFIRMATION');
     if (!allowedTransition) {
       return res.status(403).json({ error: 'This role cannot perform the requested ticket status transition.' });
     }
 
     const now = new Date().toISOString();
+    const previousStatus = suggestion.status;
+    let initialized = initializeSla(suggestion);
     suggestion.status = normalizedStatus as any;
     suggestion.updated_at = now;
     if (role === 'DEPARTMENT_HEAD' || isSuperAdmin) {
@@ -773,7 +789,9 @@ app.patch('/api/suggestions/:id/status', requireAuth, async (req: AuthRequest, r
     }
     if (normalizedStatus === 'RESOLVED_PENDING_CONFIRMATION') {
       suggestion.resolved_by_officer_id = req.user?.uid || '';
+      suggestion.assigned_officer_id = req.user?.uid || suggestion.assigned_officer_id;
       suggestion.completion_timestamp = now;
+      suggestion.actual_resolution_timestamp = now;
       const signaturePayload = JSON.stringify({
         id: suggestion.id,
         officer: suggestion.resolved_by_officer_id,
@@ -787,6 +805,29 @@ app.patch('/api/suggestions/:id/status', requireAuth, async (req: AuthRequest, r
     if (normalizedStatus === 'CLOSED') {
       suggestion.citizen_confirmed = true;
     }
+    if (normalizedStatus === 'REOPENED') {
+      suggestion.citizen_confirmed = false;
+    }
+
+    const eventType =
+      normalizedStatus === 'UNDER_REVIEW' ? 'COMPLAINT_ACKNOWLEDGED'
+      : normalizedStatus === 'IN_PROGRESS' ? 'INVESTIGATION_STARTED'
+      : normalizedStatus === 'RESOLVED_PENDING_CONFIRMATION' ? 'OFFICER_MARKED_RESOLVED'
+      : normalizedStatus === 'CLOSED' ? 'CITIZEN_CONFIRMED_RESOLUTION'
+      : normalizedStatus === 'REOPENED' ? 'CITIZEN_REJECTED_RESOLUTION'
+      : 'COMPLAINT_STATUS_UPDATED';
+    initialized = appendTimelineEvent(
+      suggestion,
+      eventType,
+      req.user?.uid || 'UNKNOWN',
+      role as any,
+      previousStatus,
+      normalizedStatus as any,
+      body.public_description || `The complaint status changed from ${previousStatus} to ${normalizedStatus}.`,
+      { requestId: body.requestId || now },
+      typeof body.after_image_url === 'string' ? body.after_image_url : undefined,
+    );
+    suggestion = initialized;
 
     await saveCivicSuggestions(suggestions.map((item) => item.id === id ? suggestion : item));
     refreshWardProjection(suggestion.ward_id);
@@ -817,9 +858,340 @@ app.get('/api/citizen/:phone/summary', requireAuth, async (req: AuthRequest, res
   });
 });
 
+app.get('/api/suggestions/:id/timeline', requireAuth, async (req: AuthRequest, res: Response) => {
+  const suggestion = getCivicSuggestions().find((item) => item.id === req.params.id);
+  if (!suggestion) return res.status(404).json({ error: 'Complaint not found.' });
+  const role = (req.user?.role || '').toUpperCase();
+  if (role === 'WARD_COUNCILLOR' && suggestion.ward_id !== req.user?.dbUser?.wardId) {
+    return res.status(403).json({ error: 'Ward councillors can only view complaints in their assigned ward.' });
+  }
+  const initialized = initializeSla(suggestion);
+  const view = getSlaView(initialized);
+  res.json({
+    success: true,
+    complaint: {
+      id: initialized.id,
+      submittedAt: initialized.created_at,
+      department: initialized.assigned_department || initialized.sla_policy_snapshot?.department,
+      status: initialized.status,
+      originalDeadline: initialized.original_deadline,
+      currentDeadline: initialized.current_deadline,
+      sla: view,
+    },
+    timeline: initialized.timeline_events || [],
+  });
+});
+
+app.post('/api/suggestions/:id/extensions/request', requireAuth, requireRole(['DEPARTMENT_HEAD', 'SUPER_ADMIN']), async (req: AuthRequest, res: Response) => {
+  const suggestions = getCivicSuggestions();
+  const index = suggestions.findIndex((item) => item.id === req.params.id);
+  if (index < 0) return res.status(404).json({ error: 'Complaint not found.' });
+  const reason = String(req.body.reason || '').trim();
+  const duration = Number(req.body.requested_duration_hours);
+  if (!reason || !Number.isFinite(duration) || duration < 1 || duration > 720) {
+    return res.status(400).json({ error: 'A valid reason and duration between 1 and 720 hours are required.' });
+  }
+  let suggestion = initializeSla(suggestions[index]);
+  if (['CLOSED', 'REJECTED'].includes(suggestion.status)) {
+    return res.status(409).json({ error: 'A resolved or rejected complaint cannot receive an extension.' });
+  }
+  const now = new Date().toISOString();
+  const extension = {
+    id: crypto.randomUUID(),
+    requested_by: req.user?.uid || '',
+    requested_by_role: req.user?.role as any,
+    reason,
+    requested_duration_hours: duration,
+    requested_at: now,
+    status: 'PENDING' as const,
+    previous_deadline: suggestion.current_deadline || suggestion.original_deadline || now,
+  };
+  suggestion.deadline_extensions = [...(suggestion.deadline_extensions || []), extension];
+  suggestion = appendTimelineEvent(suggestion, 'DEADLINE_EXTENSION_REQUESTED', req.user?.uid || 'UNKNOWN', req.user?.role as any, suggestion.status, suggestion.status, 'A deadline extension was requested.', { extensionId: extension.id, requestedDurationHours: duration, reason });
+  suggestions[index] = suggestion;
+  await saveCivicSuggestions(suggestions);
+  res.status(201).json({ success: true, suggestion, extension });
+});
+
+app.patch('/api/suggestions/:id/extensions/:extensionId', requireAuth, requireRole(['SUPER_ADMIN']), async (req: AuthRequest, res: Response) => {
+  const decisions = getCivicSuggestions();
+  const index = decisions.findIndex((item) => item.id === req.params.id);
+  if (index < 0) return res.status(404).json({ error: 'Complaint not found.' });
+  const decision = String(req.body.decision || '').toUpperCase();
+  if (!['APPROVED', 'REJECTED'].includes(decision)) {
+    return res.status(400).json({ error: 'Decision must be APPROVED or REJECTED.' });
+  }
+  const suggestion = initializeSla(decisions[index]);
+  const extensionIndex = (suggestion.deadline_extensions || []).findIndex((item) => item.id === req.params.extensionId);
+  if (extensionIndex < 0) return res.status(404).json({ error: 'Extension request not found.' });
+  const extension = suggestion.deadline_extensions![extensionIndex];
+  if (extension.status !== 'PENDING') return res.status(409).json({ error: 'This extension request has already been decided.' });
+  const now = new Date().toISOString();
+  const updated = { ...extension, status: decision as 'APPROVED' | 'REJECTED', decided_by: req.user?.uid, decided_at: now };
+  if (decision === 'APPROVED') {
+    updated.new_deadline = new Date(new Date(extension.previous_deadline).getTime() + extension.requested_duration_hours * 3600000).toISOString();
+  }
+  suggestion.deadline_extensions = [...suggestion.deadline_extensions!];
+  suggestion.deadline_extensions[extensionIndex] = updated;
+  if (decision === 'APPROVED') suggestion.current_deadline = updated.new_deadline;
+  const eventSuggestion = appendTimelineEvent(suggestion, decision === 'APPROVED' ? 'DEADLINE_EXTENSION_APPROVED' : 'DEADLINE_EXTENSION_REJECTED', req.user?.uid || 'UNKNOWN', 'SUPER_ADMIN', suggestion.status, suggestion.status, `The deadline extension was ${decision.toLowerCase()}.`, { extensionId: extension.id, reason: extension.reason });
+  decisions[index] = eventSuggestion;
+  await saveCivicSuggestions(decisions);
+  res.json({ success: true, suggestion: eventSuggestion, extension: updated });
+});
+
+app.post('/api/suggestions/:id/pause', requireAuth, requireRole(['DEPARTMENT_HEAD', 'SUPER_ADMIN']), async (req: AuthRequest, res: Response) => {
+  const suggestions = getCivicSuggestions();
+  const index = suggestions.findIndex((item) => item.id === req.params.id);
+  if (index < 0) return res.status(404).json({ error: 'Complaint not found.' });
+  const reason = String(req.body.reason || '').trim();
+  if (!reason) return res.status(400).json({ error: 'Pause reason is required.' });
+  let suggestion = initializeSla(suggestions[index]);
+  if ((suggestion.sla_pauses || []).some((pause) => !pause.resumed_at)) {
+    return res.status(409).json({ error: 'This complaint is already paused.' });
+  }
+  const pause = { id: crypto.randomUUID(), reason, started_at: new Date().toISOString(), initiated_by: req.user?.uid || 'UNKNOWN', initiated_by_role: req.user?.role as any };
+  suggestion.sla_pauses = [...(suggestion.sla_pauses || []), pause];
+  suggestion.current_sla_status = 'PAUSED';
+  suggestion = appendTimelineEvent(suggestion, 'SLA_PAUSED', req.user?.uid || 'UNKNOWN', req.user?.role as any, suggestion.status, suggestion.status, `The SLA clock was paused: ${reason}`, { pauseId: pause.id, reason });
+  suggestions[index] = suggestion;
+  await saveCivicSuggestions(suggestions);
+  res.json({ success: true, suggestion });
+});
+
+app.post('/api/suggestions/:id/resume', requireAuth, requireRole(['DEPARTMENT_HEAD', 'SUPER_ADMIN']), async (req: AuthRequest, res: Response) => {
+  const suggestions = getCivicSuggestions();
+  const index = suggestions.findIndex((item) => item.id === req.params.id);
+  if (index < 0) return res.status(404).json({ error: 'Complaint not found.' });
+  let suggestion = initializeSla(suggestions[index]);
+  const pauseIndex = (suggestion.sla_pauses || []).findIndex((pause) => !pause.resumed_at);
+  if (pauseIndex < 0) return res.status(409).json({ error: 'This complaint is not paused.' });
+  const now = new Date().toISOString();
+  const pause = suggestion.sla_pauses![pauseIndex];
+  const durationHours = Math.max(0, (new Date(now).getTime() - new Date(pause.started_at).getTime()) / 3600000);
+  suggestion.sla_pauses = [...suggestion.sla_pauses!];
+  suggestion.sla_pauses[pauseIndex] = { ...pause, resumed_at: now, duration_hours: durationHours };
+  const deadline = new Date(suggestion.current_deadline || now).getTime();
+  suggestion.current_deadline = new Date(deadline + durationHours * 3600000).toISOString();
+  suggestion.total_paused_hours = (suggestion.total_paused_hours || 0) + durationHours;
+  suggestion = appendTimelineEvent(suggestion, 'SLA_RESUMED', req.user?.uid || 'UNKNOWN', req.user?.role as any, suggestion.status, suggestion.status, 'The SLA clock was resumed.', { pauseId: pause.id, pausedHours: durationHours });
+  suggestions[index] = suggestion;
+  await saveCivicSuggestions(suggestions);
+  res.json({ success: true, suggestion });
+});
+
+app.get('/api/analytics/performance', requireAuth, requireRole(['WARD_COUNCILLOR', 'DEPARTMENT_HEAD', 'SUPER_ADMIN']), async (req: AuthRequest, res: Response) => {
+  const monitored = runSlaMonitor(getCivicSuggestions());
+  await saveCivicSuggestions(monitored);
+  let suggestions = monitored;
+  const department = String(req.query.department || '');
+  const ward = String(req.query.ward_id || '');
+  const category = String(req.query.category || '');
+  const role = (req.user?.role || '').toUpperCase();
+  if (department) suggestions = suggestions.filter((item) => item.assigned_department === department);
+  if (ward) suggestions = suggestions.filter((item) => item.ward_id === ward);
+  if (category) suggestions = suggestions.filter((item) => item.category === category);
+  if (role === 'DEPARTMENT_HEAD') suggestions = suggestions.filter((item) => item.assigned_department === 'Public Works Department');
+  if (role === 'WARD_COUNCILLOR') suggestions = suggestions.filter((item) => item.ward_id === String(req.query.ward_id || ''));
+
+  const resolved = suggestions.filter((item) => item.status === 'CLOSED');
+  const overdue = suggestions.filter((item) => item.current_sla_status === 'OVERDUE');
+  const resolutionHours = resolved.map((item) => {
+    const end = item.actual_resolution_timestamp || item.completion_timestamp || item.updated_at;
+    return Math.max(0, (new Date(end).getTime() - new Date(item.created_at).getTime()) / 3600000);
+  });
+  const average = (values: number[]) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
+  const sorted = [...resolutionHours].sort((a, b) => a - b);
+  const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
+  const withinSla = resolved.filter((item) => item.actual_resolution_timestamp && item.original_deadline && new Date(item.actual_resolution_timestamp).getTime() <= new Date(item.original_deadline).getTime()).length;
+
+  res.json({
+    success: true,
+    metrics: {
+      totalComplaints: suggestions.length,
+      resolvedComplaints: resolved.length,
+      pendingComplaints: suggestions.filter((item) => !['CLOSED', 'REJECTED'].includes(item.status)).length,
+      overdueComplaints: overdue.length,
+      averageResolutionHours: Math.round(average(resolutionHours) * 10) / 10,
+      medianResolutionHours: Math.round(median * 10) / 10,
+      withinSlaPercent: resolved.length ? Math.round((withinSla / resolved.length) * 100) : 0,
+      exceedingSlaPercent: resolved.length ? Math.round(((resolved.length - withinSla) / resolved.length) * 100) : 0,
+    },
+  });
+});
+
+app.post('/api/sla/monitor', requireAuth, requireRole(['SUPER_ADMIN']), async (_req: AuthRequest, res: Response) => {
+  const monitored = runSlaMonitor(getCivicSuggestions());
+  await saveCivicSuggestions(monitored);
+  res.json({ success: true, monitoredCount: monitored.length });
+});
+
+app.get('/api/sla/policies', requireAuth, requireRole(['SUPER_ADMIN']), (_req: AuthRequest, res: Response) => {
+  res.json({ success: true, policies: Object.values(SLA_POLICIES) });
+});
+
+app.patch('/api/sla/policies/:category', requireAuth, requireRole(['SUPER_ADMIN']), (req: AuthRequest, res: Response) => {
+  const category = String(req.params.category || '').toUpperCase();
+  if (!['ROADS', 'WASTE', 'STREETLIGHTS', 'WATER_SUPPLY'].includes(category)) {
+    return res.status(400).json({ error: 'Invalid complaint category.' });
+  }
+  const duration = req.body.duration_hours === undefined ? undefined : Number(req.body.duration_hours);
+  if (duration !== undefined && (!Number.isFinite(duration) || duration < 1 || duration > 8760)) {
+    return res.status(400).json({ error: 'duration_hours must be between 1 and 8760.' });
+  }
+  const calculationMode = req.body.calculation_mode;
+  if (calculationMode !== undefined && !['CALENDAR', 'WORKING_HOURS'].includes(calculationMode)) {
+    return res.status(400).json({ error: 'calculation_mode must be CALENDAR or WORKING_HOURS.' });
+  }
+  const policy = configureSlaPolicy(category as any, {
+    duration_hours: duration,
+    department: typeof req.body.department === 'string' ? req.body.department.trim() : undefined,
+    calculation_mode: calculationMode,
+    escalation_thresholds: req.body.escalation_thresholds,
+  });
+  res.json({ success: true, policy });
+});
+
+app.get('/api/departments/rankings', requireAuth, (req: AuthRequest, res: Response) => {
+  const rankings = calculateDepartmentRankings(getCivicSuggestions(), {
+    ward: String(req.query.ward_id || '') || undefined,
+    department: String(req.query.department || '') || undefined,
+    category: String(req.query.category || '') || undefined,
+    priority: String(req.query.priority || '') || undefined,
+    days: req.query.days ? Number(req.query.days) : 90,
+  });
+  res.json({ success: true, periodDays: req.query.days ? Number(req.query.days) : 90, weights: PERFORMANCE_WEIGHTS, rankings });
+});
+
+app.get('/api/departments/rankings/:dimension', requireAuth, (req: AuthRequest, res: Response) => {
+  const dimension = String(req.params.dimension || '').toLowerCase();
+  const rankings = calculateDepartmentRankings(getCivicSuggestions(), {
+    ward: String(req.query.ward_id || '') || undefined,
+    department: String(req.query.department || '') || undefined,
+    category: String(req.query.category || '') || undefined,
+    priority: String(req.query.priority || '') || undefined,
+    days: req.query.days ? Number(req.query.days) : 90,
+  });
+  const sorted = [...rankings];
+  if (dimension === 'responsiveness') sorted.sort((a, b) => b.responsiveness - a.responsiveness);
+  else if (dimension === 'sla-compliance') sorted.sort((a, b) => b.slaCompliance - a.slaCompliance);
+  else if (dimension === 'reliability') sorted.sort((a, b) => b.reliability - a.reliability);
+  else if (dimension === 'satisfaction') sorted.sort((a, b) => b.citizenSatisfaction - a.citizenSatisfaction);
+  else if (dimension === 'overall') sorted.sort((a, b) => b.overallScore - a.overallScore);
+  else if (dimension === 'improved') sorted.sort((a, b) => b.rankMovement - a.rankMovement);
+  else return res.status(404).json({ error: 'Unknown ranking dimension.' });
+  res.json({ success: true, dimension, rankings: sorted });
+});
+
+app.get('/api/departments/:id/performance', requireAuth, (req: AuthRequest, res: Response) => {
+  const department = decodeURIComponent(req.params.id);
+  const rankings = calculateDepartmentRankings(getCivicSuggestions(), {
+    ward: String(req.query.ward_id || '') || undefined,
+    department,
+    category: String(req.query.category || '') || undefined,
+    priority: String(req.query.priority || '') || undefined,
+    days: req.query.days ? Number(req.query.days) : 90,
+  });
+  const performance = rankings.find((item) => item.department === department);
+  if (!performance) return res.status(404).json({ error: 'Department not found.' });
+  res.json({ success: true, department: performance });
+});
+
+app.get('/api/admin/department-performance', requireAuth, requireRole(['SUPER_ADMIN', 'DEPARTMENT_HEAD']), (req: AuthRequest, res: Response) => {
+  const rankings = calculateDepartmentRankings(getCivicSuggestions(), {
+    ward: String(req.query.ward_id || '') || undefined,
+    department: String(req.query.department || '') || undefined,
+    category: String(req.query.category || '') || undefined,
+    priority: String(req.query.priority || '') || undefined,
+    days: req.query.days ? Number(req.query.days) : 90,
+  });
+  res.json({ success: true, weights: PERFORMANCE_WEIGHTS, rankings });
+});
+
+app.patch('/api/admin/department-performance/weights', requireAuth, requireRole(['SUPER_ADMIN']), (req: AuthRequest, res: Response) => {
+  try {
+    const weights = {
+      sla: Number(req.body.sla),
+      responsiveness: Number(req.body.responsiveness),
+      resolution: Number(req.body.resolution),
+      satisfaction: Number(req.body.satisfaction),
+      reliability: Number(req.body.reliability),
+    };
+    const updated = configurePerformanceWeights(weights);
+    res.json({ success: true, weights: updated });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid performance weights.' });
+  }
+});
+
+app.post('/api/complaints/:id/feedback', requireAuth, requireRole(['CITIZEN']), async (req: AuthRequest, res: Response) => {
+  try {
+    const suggestions = getCivicSuggestions();
+    const index = suggestions.findIndex((item) => item.id === req.params.id);
+    if (index < 0) return res.status(404).json({ error: 'Complaint not found.' });
+    const suggestion = suggestions[index];
+    if (suggestion.citizen_id !== req.user?.uid) {
+      return res.status(403).json({ error: 'Only the complaint citizen can submit feedback.' });
+    }
+    if (!['CLOSED', 'RESOLVED_PENDING_CONFIRMATION'].includes(suggestion.status)) {
+      return res.status(409).json({ error: 'Feedback is only available after resolution submission.' });
+    }
+    if ((suggestion.citizen_feedback || []).some((feedback) => feedback.citizen_id === req.user?.uid)) {
+      return res.status(409).json({ error: 'Feedback has already been submitted for this resolution attempt.' });
+    }
+    const fields = ['resolution_quality', 'timeliness', 'communication', 'overall_satisfaction'] as const;
+    for (const field of fields) {
+      const value = Number(req.body[field]);
+      if (!Number.isInteger(value) || value < 1 || value > 5) {
+        return res.status(400).json({ error: `${field} must be an integer from 1 to 5.` });
+      }
+    }
+    const genuinelyResolved = req.body.genuinely_resolved !== false;
+    const feedback = {
+      id: crypto.randomUUID(),
+      complaint_id: suggestion.id,
+      citizen_id: req.user.uid,
+      resolution_quality: Number(req.body.resolution_quality),
+      timeliness: Number(req.body.timeliness),
+      communication: Number(req.body.communication),
+      overall_satisfaction: Number(req.body.overall_satisfaction),
+      genuinely_resolved: genuinelyResolved,
+      written_feedback: typeof req.body.written_feedback === 'string' ? req.body.written_feedback.slice(0, 2000) : undefined,
+      created_at: new Date().toISOString(),
+    };
+    let updated = initializeSla(suggestion);
+    updated.citizen_feedback = [...(updated.citizen_feedback || []), feedback];
+    if (!genuinelyResolved) {
+      updated.status = 'REOPENED';
+      updated.citizen_confirmed = false;
+    } else if (updated.status === 'RESOLVED_PENDING_CONFIRMATION') {
+      updated.status = 'CLOSED';
+      updated.citizen_confirmed = true;
+    }
+    updated.updated_at = feedback.created_at;
+    updated = appendTimelineEvent(
+      updated,
+      genuinelyResolved ? 'CITIZEN_CONFIRMED_RESOLUTION' : 'CITIZEN_REJECTED_RESOLUTION',
+      req.user.uid,
+      'CITIZEN',
+      suggestion.status,
+      updated.status,
+      genuinelyResolved ? 'The citizen confirmed the resolution and submitted feedback.' : 'The citizen reported that the resolution was incomplete and reopened the complaint.',
+      { feedbackId: feedback.id, genuinelyResolved },
+    );
+    suggestions[index] = updated;
+    await saveCivicSuggestions(suggestions);
+    refreshWardProjection(updated.ward_id);
+    res.status(201).json({ success: true, feedback, suggestion: updated });
+  } catch (error) {
+    console.error('[CitizenFeedback] Submission failed:', error);
+    res.status(500).json({ error: 'Could not submit complaint feedback.' });
+  }
+});
+
 app.post('/api/suggestions/reset', requireAuth, requireRole(['SUPER_ADMIN']), async (_req: AuthRequest, res: Response) => {
   try {
-    await saveCivicSuggestions(INITIAL_SUGGESTIONS);
+    await saveCivicSuggestions(INITIAL_SUGGESTIONS.map((suggestion) => initializeSla(suggestion)));
     for (const wardId of new Set(INITIAL_SUGGESTIONS.map((suggestion) => suggestion.ward_id))) {
       refreshWardProjection(wardId);
     }
@@ -1388,7 +1760,7 @@ app.post('/api/sync/delta', requireAuth, async (req: AuthRequest, res: Response)
 
         if (!currentSuggestions.some((suggestion) => suggestion.id === proposal.suggestion_id)) {
           const createdAt = item.timestamp || new Date().toISOString();
-          currentSuggestions.unshift({
+          let offlineSuggestion = initializeSla({
             id: proposal.suggestion_id,
             title: proposal.title.trim().slice(0, 120),
             description: proposal.description.trim().slice(0, 5000),
@@ -1405,7 +1777,18 @@ app.post('/api/sync/delta', requireAuth, async (req: AuthRequest, res: Response)
             is_anonymous: Boolean(proposal.is_anonymous),
             created_at: createdAt,
             updated_at: createdAt,
-          });
+          } as any);
+          offlineSuggestion = appendTimelineEvent(
+            offlineSuggestion,
+            'COMPLAINT_SUBMITTED',
+            req.user.uid,
+            'CITIZEN',
+            undefined,
+            'SUBMITTED',
+            'The offline complaint was synchronized and submitted.',
+            { walId: item.walId },
+          );
+          currentSuggestions.unshift(offlineSuggestion);
         }
 
         const tokenBytes = crypto.randomBytes(4).toString('hex').toUpperCase();
@@ -2037,6 +2420,24 @@ async function startServer() {
   await seedInitialDatabaseIfEmpty();
   await reconcileStorageOnStartup();
   warmupSummaries(readWorkLogsFile());
+
+  // Initialize backward-compatible SLA snapshots and monitor complaints independently
+  // of page visits. Persisted events prevent duplicate escalation after restarts.
+  const migrateAndMonitorCivicSla = async () => {
+    try {
+      const current = getCivicSuggestions();
+      const initialized = current.map((suggestion) => initializeSla(suggestion));
+      const monitored = runSlaMonitor(initialized);
+      await saveCivicSuggestions(monitored);
+    } catch (error) {
+      console.warn('[SLA] Scheduled complaint SLA monitor failed:', error);
+    }
+  };
+  await migrateAndMonitorCivicSla();
+  const slaMonitorTimer = setInterval(() => {
+    void migrateAndMonitorCivicSla();
+  }, 60 * 1000);
+  slaMonitorTimer.unref?.();
 
   const distPath = path.resolve('dist');
   const indexHtmlPath = path.join(distPath, 'index.html');

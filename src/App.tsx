@@ -16,8 +16,9 @@ import { fetchWithAuth, obtainAuthSession } from './services/auth';
 import { loadCivicSuggestions, submitCivicSuggestion, updateCivicSuggestion, upvoteCivicSuggestion, type NewSuggestion } from './services/civicApi';
 import { INITIAL_SUGGESTIONS } from './data/initialSuggestions';
 import { BoidsCanvas } from './components/BoidsCanvas';
+import { DepartmentRankings } from './components/DepartmentRankings';
 
-type ActiveViewTab = 'all' | 'propose' | 'dashboard' | 'ledger' | 'map';
+type ActiveViewTab = 'all' | 'propose' | 'dashboard' | 'ledger' | 'map' | 'rankings';
 const DEMO_CITIZEN_PHONE = '+919876543210';
 
 const AppContent: React.FC = () => {
@@ -114,6 +115,7 @@ const AppContent: React.FC = () => {
   const showDashboard = activeTab === 'all' || activeTab === 'dashboard';
   const showLedger = activeTab === 'all' || activeTab === 'ledger';
   const showMap = activeTab === 'all' || activeTab === 'map';
+  const showRankings = activeTab === 'all' || activeTab === 'rankings';
 
   return (
     <div className="min-h-screen relative font-sans flex flex-col selection:bg-[#c29437] selection:text-[#19231f]">
@@ -144,6 +146,7 @@ const AppContent: React.FC = () => {
             ['dashboard', '📊 Role dashboard'],
             ['ledger', '📋 Civic ledger'],
             ['map', '🗺️ Issue map'],
+            ['rankings', '🏛️ Department rankings'],
             ['all', '🏛️ All-in-one'],
           ] as const).map(([tab, label]) => <button key={tab} type="button" onClick={() => setActiveTab(tab)} className={`px-4 py-2.5 text-xs sm:text-sm font-black whitespace-nowrap transition-all rounded-2xl border-2 border-[#232b28] ${activeTab === tab ? 'bg-[#1b4332] text-white shadow-[3px_3px_0px_#232b28]' : 'comic-btn-cream text-[#232b28]'}`}>{label}</button>)}
         </nav>
@@ -184,6 +187,11 @@ const AppContent: React.FC = () => {
               onUpvote={handleUpvote}
             />}
             {showMap && <LiveMap suggestions={suggestions} onOpenSuggestion={openSuggestion} onUpvote={handleUpvote} />}
+            {showRankings && <DepartmentRankings
+              wards={wards}
+              selectedWard={selectedWard}
+              categories={['ROADS', 'WASTE', 'STREETLIGHTS', 'WATER_SUPPLY']}
+            />}
           </main>
         </div>
 
@@ -203,6 +211,12 @@ const AppContent: React.FC = () => {
         onClose={() => setSelectedSuggestion(null)}
         canConfirmResolution={userRole === 'CITIZEN' && selectedSuggestion?.citizen_id === currentUserId}
         onConfirmResolution={(id) => handleStatusUpdate(id, 'CLOSED')}
+        onRejectResolution={(id) => handleStatusUpdate(id, 'REOPENED')}
+        onFeedbackSubmitted={(updated) => {
+          setSuggestions((current) => current.map((item) => item.id === updated.id ? updated : item));
+          setSelectedSuggestion(updated);
+          showToast(updated.status === 'REOPENED' ? 'Feedback submitted. The complaint was reopened.' : 'Feedback submitted. Department ratings will be updated.');
+        }}
       />
       <AndroidInstallModal
         isOpen={isInstallModalOpen}

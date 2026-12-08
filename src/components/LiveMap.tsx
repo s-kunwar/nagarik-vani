@@ -23,6 +23,7 @@ const STATUS_COLORS: Record<Suggestion['status'], string> = {
   RESOLVED_PENDING_CONFIRMATION: '#f97316',
   CLOSED: '#16a34a',
   REJECTED: '#6b7280',
+  REOPENED: '#2563eb',
 };
 
 const CATEGORY_LABELS: Record<Suggestion['category'], string> = {

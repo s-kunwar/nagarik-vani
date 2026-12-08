@@ -14,7 +14,85 @@ export type SuggestionStatus =
   | 'IN_PROGRESS'
   | 'RESOLVED_PENDING_CONFIRMATION'
   | 'CLOSED'
-  | 'REJECTED';
+  | 'REJECTED'
+  | 'REOPENED';
+
+export type SlaStatus = 'ON_TRACK' | 'APPROACHING' | 'OVERDUE' | 'PAUSED' | 'RESOLVED';
+
+export interface CitizenComplaintFeedback {
+  id: string;
+  complaint_id: string;
+  citizen_id: string;
+  resolution_quality: number;
+  timeliness: number;
+  communication: number;
+  overall_satisfaction: number;
+  genuinely_resolved: boolean;
+  written_feedback?: string;
+  created_at: string;
+}
+
+export interface DepartmentPerformanceWeights {
+  sla: number;
+  responsiveness: number;
+  resolution: number;
+  satisfaction: number;
+  reliability: number;
+}
+
+export interface ComplaintTimelineEvent {
+  id: string;
+  complaint_id: string;
+  event_type: string;
+  previous_status?: SuggestionStatus;
+  new_status?: SuggestionStatus;
+  timestamp: string;
+  actor_id: string;
+  actor_role: UserRole;
+  department: string;
+  public_description: string;
+  evidence_reference?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface SlaPolicySnapshot {
+  policy_id: string;
+  category: CivicCategory;
+  department: string;
+  priority: SuggestionPriority;
+  duration_hours: number;
+  calculation_mode: 'CALENDAR' | 'WORKING_HOURS';
+  escalation_thresholds: {
+    approaching_percent: number;
+    overdue_percent: number;
+    department_head_hours: number;
+    administrative_hours: number;
+  };
+}
+
+export interface DeadlineExtension {
+  id: string;
+  requested_by: string;
+  requested_by_role: UserRole;
+  reason: string;
+  requested_duration_hours: number;
+  requested_at: string;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  decided_by?: string;
+  decided_at?: string;
+  previous_deadline: string;
+  new_deadline?: string;
+}
+
+export interface SlaPause {
+  id: string;
+  reason: string;
+  started_at: string;
+  resumed_at?: string;
+  initiated_by: string;
+  initiated_by_role: UserRole;
+  duration_hours?: number;
+}
 
 export type VerificationStatus = 
   | 'location_submitted' 
@@ -61,6 +139,21 @@ export interface Suggestion {
   citizen_confirmed?: boolean;
   digital_signature_hash?: string;
   completion_timestamp?: string;
+  assigned_department?: string;
+  assigned_officer_id?: string;
+  sla_policy_snapshot?: SlaPolicySnapshot;
+  original_deadline?: string;
+  current_deadline?: string;
+  actual_resolution_timestamp?: string;
+  total_elapsed_hours?: number;
+  total_paused_hours?: number;
+  current_sla_status?: SlaStatus;
+  escalated_level?: 0 | 1 | 2 | 3;
+  escalated_at?: string;
+  timeline_events?: ComplaintTimelineEvent[];
+  deadline_extensions?: DeadlineExtension[];
+  sla_pauses?: SlaPause[];
+  citizen_feedback?: CitizenComplaintFeedback[];
 }
 
 export interface Upvote {

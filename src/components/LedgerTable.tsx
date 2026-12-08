@@ -17,6 +17,7 @@ const STATUS_STYLES: Record<Suggestion['status'], string> = {
   RESOLVED_PENDING_CONFIRMATION: 'bg-[#ffedd5] text-[#9a3412] border-[#ea580c]',
   CLOSED: 'bg-[#dcfce7] text-[#166534] border-[#16a34a]',
   REJECTED: 'bg-[#f3f4f6] text-[#374151] border-[#6b7280]',
+  REOPENED: 'bg-[#dbeafe] text-[#1d4ed8] border-[#2563eb]',
 };
 
 const STATUS_LABELS: Record<Suggestion['status'], string> = {
@@ -26,6 +27,7 @@ const STATUS_LABELS: Record<Suggestion['status'], string> = {
   RESOLVED_PENDING_CONFIRMATION: 'RESOLVED PENDING CONFIRMATION',
   CLOSED: 'CLOSED',
   REJECTED: 'REJECTED',
+  REOPENED: 'REOPENED',
 };
 
 export const LedgerTable: React.FC<LedgerTableProps> = ({ suggestions, onOpenSuggestion, onUpvote, userRole = 'CITIZEN' }) => {
